@@ -38,6 +38,20 @@ class LocalServerSecurityTests(unittest.TestCase):
         conn.close()
         return result
 
+    def test_reconcile_endpoint_requires_origin_and_accepts_no_target_override(self):
+        headers = {"Host": f"127.0.0.1:{self.port}", "Origin": f"http://127.0.0.1:{self.port}", "Content-Type": "application/json"}
+        with patch.object(self.manager, 'reconcile_llm_release', create=True, return_value={'verified': True}) as reconcile:
+            code, _, _ = self.request('POST', '/api/reconcile-server', {**headers, 'Origin': 'https://evil.example'}, b'{}')
+            self.assertEqual(code, 403)
+            reconcile.assert_not_called()
+            code, _, _ = self.request('POST', '/api/reconcile-server', headers, b'{"port":11435}')
+            self.assertEqual(code, 400)
+            reconcile.assert_not_called()
+            code, _, body = self.request('POST', '/api/reconcile-server', headers, b'{}')
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), {'verified': True})
+            reconcile.assert_called_once_with()
+
     def test_ui_and_json_api_are_served_with_security_headers(self):
         status, headers, body = self.request("GET", "/")
         self.assertEqual(status, 200)

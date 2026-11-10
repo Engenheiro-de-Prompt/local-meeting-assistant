@@ -105,6 +105,14 @@ class ResourceGuard:
         with self.lock:
             self.failure = reason
 
+    def clear_failure(self, expected_reason):
+        """Compare-and-clear only the named failure; never reset policy state."""
+        with self.lock:
+            if not expected_reason or self.failure != expected_reason:
+                return False
+            self.failure = ''
+            return True
+
     def snapshot(self, *, analysis_interval_s=180, transcription_interval_s=45) -> dict:
         with self.lock:
             age = None if self.sampled_at is None else max(0, self.clock() - self.sampled_at)
@@ -121,7 +129,7 @@ class ResourceGuard:
             llm = level == 0  # No user-defined card priority: suspend all rather than pick silently.
             whisper = level < 3
             return dict(level=level, level_name=LEVEL_NAMES[level], reason=reason,
-                        recording_only=self.recording_only, telemetry_stale=stale,
+                        failure=self.failure, recording_only=self.recording_only, telemetry_stale=stale,
                         sample_age_s=None if age is None else round(age, 2), latest=dict(self.latest),
                         requested_analysis_interval_s=analysis_interval_s,
                         requested_transcription_interval_s=transcription_interval_s,

@@ -68,6 +68,8 @@ class InferenceDeferred(RuntimeError):
 # One wall-clock budget for an analysis, including compaction and validation retries.
 LLM_ANALYSIS_DEADLINE_SECONDS = 120
 LLM_CANCEL_POLL_SECONDS = 0.05
+LLM_RELEASE_PROBE_TIMEOUT_SECONDS = 2
+LLM_RELEASE_PROBE_MAX_BYTES = 65536
 
 
 class InferenceCancelled(InferenceDeferred):
@@ -108,6 +110,7 @@ def _ollama_http_request(port, body, max_bytes):
     check = getattr(_INFERENCE_CONTEXT, "check", None)
     deadline = getattr(_INFERENCE_CONTEXT, "deadline", None)
     _before_llm_request()
+    _INFERENCE_CONTEXT.request_port = port
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
     done = threading.Event()
     cancelled = []
@@ -870,6 +873,8 @@ class MeetingManager:
         self._inference_kind = None
         self._whisper_process = None
         self._llm_release_state = "not_requested"
+        self._llm_failure_generation = 0
+        self._llm_failure_port = None
         self._restore_latest_completed()
         if self.session:
             self.resource_guard.set_recording_only(self.session.get("recording_only", False))
@@ -1035,6 +1040,83 @@ class MeetingManager:
                 atomic_write_json(pathlib.Path(self.session["session_json"]), self._persistable_session())
         return self.status()
 
+    def reconcile_llm_release(self):
+        """Passively verify release; never unload/kill a shared server or resume work."""
+        reason = "llm_server_release_unverified"
+        with self.lock:
+            session, guard = self.session, self.resource_guard
+            session_id = session.get("session_id") if session else None
+            port = session.get("ollama_port") if session else None
+            generation = self._llm_failure_generation
+            with guard.lock:
+                failure = guard.failure
+            if (failure != reason or self._llm_release_state != "server_release_unverified"
+                    or type(port) is not int or port not in (11434, 11435)
+                    or port != self._llm_failure_port or self._inference_kind is not None
+                    or self._inference_lock.locked() or self._shutdown_requested.is_set()):
+                raise RuntimeError("Verificação indisponível para o contexto atual do servidor.")
+
+        # No manager lock during network I/O; HTTPConnection uses no proxy/redirects.
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=LLM_RELEASE_PROBE_TIMEOUT_SECONDS)
+        expired = threading.Event()
+        probe_sockets = []
+        def expire_probe():
+            expired.set()
+            sock = getattr(connection, "sock", None)
+            for sock in [*probe_sockets, sock]:
+                if isinstance(sock, socket.socket):
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            connection.close()
+        deadline = threading.Timer(LLM_RELEASE_PROBE_TIMEOUT_SECONDS, expire_probe)
+        deadline.daemon = True
+        deadline.start()
+        try:
+            connection.request("GET", "/api/ps", headers={"Accept": "application/json"})
+            # HTTP/1.0 getresponse may detach connection.sock; retain it first.
+            probe_sockets.append(getattr(connection, "sock", None))
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ValueError("unexpected status")
+            raw = response.read(LLM_RELEASE_PROBE_MAX_BYTES + 1)
+            remaining = response.length
+            if expired.is_set() or (type(remaining) is int and remaining > 0):
+                raise ValueError("incomplete or expired response")
+            if len(raw) > LLM_RELEASE_PROBE_MAX_BYTES:
+                raise ValueError("oversize response")
+            def unique_object(pairs):
+                result = dict(pairs)
+                if len(result) != len(pairs):
+                    raise ValueError("duplicate keys")
+                return result
+            body = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+            if type(body) is not dict or set(body) != {"models"} or type(body["models"]) is not list or body["models"]:
+                raise ValueError("release not verified")
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            raise RuntimeError("Servidor não confirmou ausência de modelos; proteção mantida.") from exc
+        finally:
+            deadline.cancel()
+            deadline.join()
+            connection.close()
+
+        with self.lock:
+            if (self.session is not session or not session or session.get("session_id") != session_id
+                    or session.get("ollama_port") != port
+                    or self.resource_guard is not guard or self._llm_failure_generation != generation
+                    or self._llm_failure_port != port or self._llm_release_state != "server_release_unverified"
+                    or self._inference_kind is not None or self._shutdown_requested.is_set()
+                    or not self._inference_lock.acquire(blocking=False)):
+                raise RuntimeError("Contexto mudou durante a verificação; proteção mantida.")
+            try:
+                if not guard.clear_failure(reason):
+                    raise RuntimeError("Falha mudou durante a verificação; proteção mantida.")
+                self._llm_release_state = "verified_no_models"
+            finally:
+                self._inference_lock.release()
+        return self.status()
+
     @contextmanager
     def _inference(self, kind):
         if self._shutdown_requested.is_set() or not self.resource_guard.allowed(kind):
@@ -1051,6 +1133,7 @@ class MeetingManager:
             check()
             _INFERENCE_CONTEXT.check = check
             _INFERENCE_CONTEXT.request_started = False
+            _INFERENCE_CONTEXT.request_port = None
             if kind == "llm":
                 deadline = time.monotonic() + LLM_ANALYSIS_DEADLINE_SECONDS
                 _INFERENCE_CONTEXT.deadline = min(previous_deadline, deadline) if previous_deadline is not None else deadline
@@ -1062,13 +1145,19 @@ class MeetingManager:
                 self._llm_release_state = "response_completed_model_unload_not_verified"
         except (InferenceDeferred, OSError, http.client.HTTPException):
             if kind == "llm" and getattr(_INFERENCE_CONTEXT, "request_started", False):
-                self._llm_release_state = "server_release_unverified"
-                self.resource_guard.fail("llm_server_release_unverified")
+                with self.lock:
+                    self._llm_failure_generation += 1
+                    self._llm_failure_port = getattr(_INFERENCE_CONTEXT, "request_port", None)
+                    self._llm_release_state = "server_release_unverified"
+                    with self.resource_guard.lock:
+                        if self.resource_guard.failure in ("", "llm_server_release_unverified"):
+                            self.resource_guard.fail("llm_server_release_unverified")
             raise
         finally:
             _INFERENCE_CONTEXT.check = None
             _INFERENCE_CONTEXT.deadline = previous_deadline
             _INFERENCE_CONTEXT.request_started = False
+            _INFERENCE_CONTEXT.request_port = None
             self._inference_kind = None
             self._inference_lock.release()
 
@@ -1168,7 +1257,10 @@ class MeetingManager:
                 self._resource_sampler = ResourceSampler()
             self._resource_session = session
             if self._llm_release_state == "server_release_unverified":
-                self.resource_guard.fail("llm_server_release_unverified")
+                self._llm_failure_generation += 1
+                with self.resource_guard.lock:
+                    if self.resource_guard.failure in ("", "llm_server_release_unverified"):
+                        self.resource_guard.fail("llm_server_release_unverified")
             self._resource_sampler.collect(session.get("folder", self.recordings_dir))
             self._record_resource_sample(session, persist=False)
             thread = threading.Thread(target=self._resource_monitor_loop, args=(session, stop),
@@ -2590,6 +2682,10 @@ def make_handler(manager: MeetingManager):
                     self._send(200, manager.stop())
                 elif self.path == "/api/analyze":
                     self._send(202, manager.analyze_now())
+                elif self.path == "/api/reconcile-server":
+                    if payload:
+                        raise ValueError("Envie um objeto vazio; o servidor usa somente a porta da falha atual.")
+                    self._send(200, manager.reconcile_llm_release())
                 elif self.path == "/api/resource-guard":
                     self._send(200, manager.set_resource_guard(payload))
                 elif self.path == "/api/live-boxes":

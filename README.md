@@ -41,6 +41,12 @@ Open `http://127.0.0.1:18766/`. By default, recordings are written to a director
 
 The launcher can use an existing recorder virtual environment when available; otherwise it uses `python3`. Set `MEETING_PYTHON` to choose explicitly. A private user config file may be placed at `${XDG_CONFIG_HOME:-$HOME/.config}/local-meeting-assistant/env`; this is useful for machine-specific data locations and must remain outside Git. All paths can be overridden with environment variables; do not commit local config files or machine-specific paths.
 
+## Recuperar processamento após cancelamento do LLM
+
+Se a proteção indicar `llm_server_release_unverified`, clique em **Verificar servidor** (disponível mesmo com Whisper bloqueado). O backend consulta somente `GET /api/ps` em `127.0.0.1`, na mesma porta da requisição interrompida (11434 ou 11435), com prazo de 2 segundos e resposta limitada a 64 KiB. Somente HTTP 200 e um objeto JSON estrito `{"models":[]}` permitem limpar essa falha; erros, modelos presentes e contexto alterado mantêm o bloqueio. A verificação é pontual: não impede novos trabalhos de outros clientes no servidor compartilhado.
+
+A ação não mata processos, não descarrega modelos e não envia `keep_alive:0`; tampouco retoma trabalho automaticamente. Pausa manual, outras falhas, pressão de recursos e cooldown continuam valendo. Desative **Somente gravar**, se necessário, aguarde a proteção permitir e use **Retomar processamento pendente**. Áudio, chunks e checkpoints permanecem inalterados pela verificação. A API correspondente é `POST /api/reconcile-server` com corpo `{}`, sob as mesmas verificações de origem das demais ações locais; não aceita porta/host fornecidos pelo cliente.
+
 ## Tests
 
 ```bash

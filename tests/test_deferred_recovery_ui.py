@@ -13,6 +13,25 @@ class DeferredRecoveryUiTests(unittest.TestCase):
         harness.setUp()
         harness.run_js(code)
 
+    def test_server_verification_available_while_whisper_blocked_and_readback_enables_resume(self):
+        self.run_js('''
+const s={state:'processing',session_id:'synthetic',pending_final_processing:true,processing_worker_alive:false,resource_guard:{level:4,failure:'llm_server_release_unverified',llm_release_state:'server_release_unverified',inference_kind:null,recording_only:false,transcription_allowed:false,capture_alive:false}};
+latestStatus=s;renderResourceGuard(s);assert.equal(nodes.reconcileServer.disabled,false);assert.equal(nodes.resumeProcessing.disabled,true);
+let release,count=0;const fresh={...s,resource_guard:{...s.resource_guard,level:0,failure:'',llm_release_state:'verified_no_models',transcription_allowed:true}};
+api=async(path,body)=>{posts.push({path,body});if(path==='/api/reconcile-server'){count++;await new Promise(r=>release=r);return fresh}return fresh};
+const pending=reconcileServer();assert.equal(nodes.reconcileServer.disabled,true);await reconcileServer();assert.equal(count,1);release();await pending;
+assert.equal(posts.map(p=>p.path).join(','),'/api/reconcile-server,/api/status');assert.equal(nodes.reconcileServer.disabled,true);assert.equal(nodes.resumeProcessing.disabled,false);
+''')
+
+    def test_verification_error_keeps_resume_blocked_and_manual_pause_is_separate(self):
+        self.run_js('''
+const s={state:'processing',session_id:'synthetic',pending_final_processing:true,processing_worker_alive:false,resource_guard:{level:4,failure:'llm_server_release_unverified',reason:'user_recording_only',llm_release_state:'server_release_unverified',inference_kind:null,recording_only:true,transcription_allowed:false,capture_alive:false}};
+latestStatus=s;renderResourceGuard(s);assert.equal(nodes.reconcileServer.disabled,false);
+api=async(path)=>{if(path==='/api/reconcile-server')throw Error('synthetic occupied');return s};
+await reconcileServer();assert.match(nodes.resourceGuardError.textContent,/synthetic occupied/);assert.equal(nodes.resumeProcessing.disabled,true);assert.equal(nodes.clearRecordingOnly.disabled,false);
+for(const g of [undefined,{}, {...s.resource_guard,failure:'audio_safety_error'}, {...s.resource_guard,inference_kind:'llm'}]){latestStatus={...s,resource_guard:g};renderResourceGuard(latestStatus);assert.equal(nodes.reconcileServer.disabled,true)}
+''')
+
     def test_safe_explicit_resume_reads_back_and_never_autoresumes(self):
         self.run_js('''
 const s={state:'processing',session_id:'synthetic',pending_final_processing:true,processing_worker_alive:false,resource_guard:{level:0,recording_only:false,transcription_allowed:true,capture_alive:false}};
