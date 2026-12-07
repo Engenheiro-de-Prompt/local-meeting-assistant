@@ -18,6 +18,7 @@ A desktop-friendly, local-first meeting recorder with incremental transcription 
 - Backend resource protection with separate requested/effective AI cadence, cancellable workers, recording-only fallback and pending-work recovery. See `docs/resource-safety-operation.md` for thresholds and limitations.
 - Audio progress monitoring, retained original chunks, periodic synchronization and explicit recovery of interrupted PCM WAV files. See `docs/audio-preservation-scope.md`.
 - Optional Swift/AppKit menu-bar resource monitor on macOS; build and headless tests are documented in `native-monitor/README.md`.
+- Optional offline speaker labels: `speakers.py` rewrites a finished transcript as "Pessoa 1", "Pessoa 2"… by clustering local voice embeddings. See [speaker labels](docs/SPEAKER_LABELS.md).
 
 ## Requirements
 
